@@ -1,8 +1,9 @@
+mod walk;
+
 use byte_sentry::Database;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -23,47 +24,9 @@ impl Summary {
 
 fn scan(database: &Database, root: PathBuf, output: &mut impl Write) -> io::Result<Summary> {
     let mut summary = Summary::default();
-    let mut pending = vec![root];
-    while let Some(path) = pending.pop() {
-        let kind = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata.file_type(),
-            Err(error) => {
-                summary.error(&path, error);
-                continue;
-            }
-        };
-        if kind.is_dir() {
-            match fs::read_dir(&path) {
-                Ok(entries) => {
-                    for entry in entries {
-                        match entry {
-                            Ok(entry) => pending.push(entry.path()),
-                            Err(error) => summary.error(&path, error),
-                        }
-                    }
-                }
-                Err(error) => summary.error(&path, error),
-            }
-        } else if kind.is_file() {
-            // Refuse a final-component symlink and avoid waiting on a replaced FIFO.
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-                .and_then(|file| {
-                    if file.metadata()?.is_file() {
-                        Ok(file)
-                    } else {
-                        Err(io::Error::other("путь больше не указывает на обычный файл"))
-                    }
-                });
-            let file = match file {
-                Ok(file) => file,
-                Err(error) => {
-                    summary.error(&path, error);
-                    continue;
-                }
-            };
+    let mut failure = None;
+    walk::walk(root, |entry| {
+        if let walk::Entry::File(path, file) = entry {
             let mut output_error = None;
             let result = database.scan(file, |id, offset| {
                 if let Err(error) = writeln!(output, "СОВПАДЕНИЕ {:?} {} {}", path, id, offset)
@@ -76,15 +39,22 @@ fn scan(database: &Database, root: PathBuf, output: &mut impl Write) -> io::Resu
                 Ok(())
             });
             if let Some(error) = output_error {
-                return Err(error);
+                failure = Some(error);
+                return false;
             }
             match result {
                 Ok(()) => summary.scanned += 1,
                 Err(error) => summary.error(&path, error),
             }
+        } else if let walk::Entry::Error(path, error) = entry {
+            summary.error(&path, error);
         } else {
             summary.skipped += 1;
         }
+        true
+    });
+    if let Some(error) = failure {
+        return Err(error);
     }
     Ok(summary)
 }
