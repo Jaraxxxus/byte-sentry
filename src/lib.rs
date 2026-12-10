@@ -102,10 +102,10 @@ impl Database {
     }
 
     /// Reports each occurrence, including overlapping ones, with a zero-based offset.
-    pub fn scan(
-        &self,
+    pub fn scan<'a>(
+        &'a self,
         mut input: impl Read,
-        mut report: impl FnMut(&str, u64) -> io::Result<()>,
+        mut report: impl FnMut(&'a str, u64) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut block = [0; BLOCK_SIZE];
         let mut states = vec![0; self.signatures.len()];

@@ -1,11 +1,14 @@
 mod walk;
 
 use byte_sentry::Database;
+use crossbeam_channel::{bounded, Receiver, Sender};
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread;
 
 #[derive(Default)]
 struct Summary {
@@ -15,51 +18,89 @@ struct Summary {
     errors: u64,
 }
 
-impl Summary {
-    fn error(&mut self, path: &Path, error: impl std::fmt::Display) {
-        self.errors += 1;
-        eprintln!("ОШИБКА {:?} — {}", path, error);
-    }
+enum Event<'a> {
+    Match(Arc<Path>, &'a str, u64),
+    Scanned,
+    Skipped,
+    Error(Arc<Path>, io::Error),
 }
 
-fn scan(database: &Database, root: PathBuf, output: &mut impl Write) -> io::Result<Summary> {
-    let mut summary = Summary::default();
-    let mut failure = None;
-    walk::walk(root, |entry| {
-        if let walk::Entry::File(path, file) = entry {
-            let mut output_error = None;
-            let result = database.scan(file, |id, offset| {
-                if let Err(error) = writeln!(output, "СОВПАДЕНИЕ {:?} {} {}", path, id, offset)
-                {
-                    let kind = error.kind();
-                    output_error = Some(error);
-                    return Err(kind.into());
-                }
-                summary.matches += 1;
-                Ok(())
-            });
-            if let Some(error) = output_error {
-                failure = Some(error);
-                return false;
+fn scan_files<'a>(
+    database: &'a Database,
+    files: Receiver<(PathBuf, File)>,
+    events: Sender<Event<'a>>,
+) {
+    for (path, file) in files {
+        let path: Arc<Path> = path.into();
+        let mut disconnected = false;
+        let result = database.scan(file, |id, offset| {
+            disconnected = events.send(Event::Match(path.clone(), id, offset)).is_err();
+            if disconnected {
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
-            match result {
-                Ok(()) => summary.scanned += 1,
-                Err(error) => summary.error(&path, error),
-            }
-        } else if let walk::Entry::Error(path, error) = entry {
-            summary.error(&path, error);
-        } else {
-            summary.skipped += 1;
+            Ok(())
+        });
+        if disconnected {
+            return;
         }
-        true
-    });
-    if let Some(error) = failure {
-        return Err(error);
+        let event = match result {
+            Ok(()) => Event::Scanned,
+            Err(error) => Event::Error(path, error),
+        };
+        if events.send(event).is_err() {
+            return;
+        }
     }
-    Ok(summary)
 }
 
-const USAGE: &str = "Использование: byte-sentry scan <база.db> <файл-или-каталог>";
+fn scan(
+    database: &Database,
+    root: PathBuf,
+    jobs: usize,
+    output: &mut impl Write,
+) -> io::Result<Summary> {
+    thread::scope(|scope| {
+        let (file_tx, file_rx) = bounded(jobs * 2);
+        let (event_tx, event_rx) = bounded(jobs * 8);
+        for _ in 0..jobs {
+            let files = file_rx.clone();
+            let events = event_tx.clone();
+            thread::Builder::new().spawn_scoped(scope, move || {
+                scan_files(database, files, events);
+            })?;
+        }
+        drop(file_rx);
+        thread::Builder::new().spawn_scoped(scope, move || {
+            walk::walk(root, |entry| match entry {
+                walk::Entry::File(path, file) => file_tx.send((path, file)).is_ok(),
+                walk::Entry::Skipped => event_tx.send(Event::Skipped).is_ok(),
+                walk::Entry::Error(path, error) => {
+                    event_tx.send(Event::Error(path.into(), error)).is_ok()
+                }
+            });
+        })?;
+
+        let mut summary = Summary::default();
+        for event in event_rx {
+            match event {
+                Event::Match(path, id, offset) => {
+                    writeln!(output, "СОВПАДЕНИЕ {:?} {} {}", path, id, offset)?;
+                    summary.matches += 1;
+                }
+                Event::Scanned => summary.scanned += 1,
+                Event::Skipped => summary.skipped += 1,
+                Event::Error(path, error) => {
+                    summary.errors += 1;
+                    eprintln!("ОШИБКА {:?} — {}", path, error);
+                }
+            }
+        }
+        Ok(summary)
+    })
+}
+
+const MAX_JOBS: usize = 256;
+const USAGE: &str = "Использование: byte-sentry scan [--jobs N] [--] <база.db> <файл-или-каталог>\nN: 1–256, по умолчанию 1";
 
 fn run() -> Result<u8, Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
@@ -72,15 +113,25 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         println!("{USAGE}");
         return Ok(0);
     }
-    let (Some(database_path), Some(root), None) = (args.next(), args.next(), args.next()) else {
-        return Err(USAGE.into());
-    };
     if command.as_deref().and_then(|s| s.to_str()) != Some("scan") {
         return Err(USAGE.into());
     }
+    let mut args = args.peekable();
+    let jobs = if args.next_if(|arg| arg == "--jobs").is_some() {
+        args.next()
+            .and_then(|arg| arg.to_str()?.parse::<usize>().ok())
+            .filter(|jobs| (1..=MAX_JOBS).contains(jobs))
+            .ok_or("--jobs ожидает целое число от 1 до 256")?
+    } else {
+        1
+    };
+    args.next_if(|arg| arg == "--");
+    let (Some(database_path), Some(root), None) = (args.next(), args.next(), args.next()) else {
+        return Err(USAGE.into());
+    };
     let database = Database::parse(&fs::read_to_string(database_path)?)?;
     let mut output = io::BufWriter::new(io::stdout().lock());
-    let summary = scan(&database, root.into(), &mut output)?;
+    let summary = scan(&database, root.into(), jobs, &mut output)?;
     writeln!(
         output,
         "Проверено: {} | Совпадений: {} | Пропущено: {} | Ошибок: {}",

@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+crossbeam-channel = "0.5"
 rustix = { version = "1", features = ["fs"] }
 
 [[bench]]
