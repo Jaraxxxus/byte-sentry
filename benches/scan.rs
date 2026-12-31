@@ -23,12 +23,12 @@ fn main() {
             }
             let start = Instant::now();
             let database = Database::parse(black_box(&source)).unwrap();
-            let kmp_setup = start.elapsed();
+            let custom_setup = start.elapsed();
             let start = Instant::now();
             let automaton = AhoCorasick::new(black_box(&patterns)).unwrap();
             let ac_setup = start.elapsed();
 
-            let kmp = measure(size_mib, || {
+            let custom = measure(size_mib, || {
                 database
                     .scan(black_box(bytes.as_slice()), |_, _| Ok(()))
                     .unwrap();
@@ -41,7 +41,7 @@ fn main() {
                 );
             });
             println!(
-                "{size_mib:2} MiB | {rules:3} правил | KMP {kmp:8.1} MiB/s ({kmp_setup:?}) | AC {ac:8.1} MiB/s ({ac_setup:?})"
+                "{size_mib:2} MiB | {rules:3} правил | AC (custom) {custom:8.1} MiB/s ({custom_setup:?}) | AC (crate) {ac:8.1} MiB/s ({ac_setup:?})"
             );
         }
     }
