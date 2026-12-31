@@ -1,3 +1,4 @@
+use byte_sentry::object::{ObjectName, ScanObject};
 use rustix::fd::AsFd;
 use rustix::fs::{fstat, openat, statat, AtFlags, Dir, FileType, Mode, OFlags, CWD};
 use std::ffi::OsStr;
@@ -7,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub enum Entry {
-    File(PathBuf, File),
+    Object(ScanObject),
     Skipped,
     Error(PathBuf, io::Error),
 }
@@ -56,7 +57,9 @@ pub fn walk(root: PathBuf, mut emit: impl FnMut(Entry) -> bool) {
                 directories.push((directory, path));
                 true
             }
-            Ok(Opened::File(file)) => emit(Entry::File(path, file)),
+            Ok(Opened::File(file)) => {
+                emit(Entry::Object(ScanObject::new(ObjectName::new(path), file)))
+            }
             Ok(Opened::Skipped) => emit(Entry::Skipped),
             Err(error) => emit(Entry::Error(path, error)),
         };

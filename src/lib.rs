@@ -4,6 +4,8 @@ use std::io::{self, Read};
 
 pub const BLOCK_SIZE: usize = 64 * 1024;
 
+pub mod object;
+
 #[derive(Debug)]
 pub struct DatabaseError {
     pub line: usize,

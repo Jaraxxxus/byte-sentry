@@ -1,11 +1,12 @@
 mod walk;
 
+use byte_sentry::object::{ObjectName, ScanObject};
 use byte_sentry::Database;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
@@ -19,22 +20,23 @@ struct Summary {
 }
 
 enum Event<'a> {
-    Match(Arc<Path>, &'a str, u64),
+    Match(Arc<ObjectName>, &'a str, u64),
     Scanned,
     Skipped,
-    Error(Arc<Path>, io::Error),
+    Error(Arc<ObjectName>, io::Error),
 }
 
-fn scan_files<'a>(
+fn scan_objects<'a>(
     database: &'a Database,
-    files: Receiver<(PathBuf, File)>,
+    objects: Receiver<ScanObject>,
     events: Sender<Event<'a>>,
 ) {
-    for (path, file) in files {
-        let path: Arc<Path> = path.into();
+    for object in objects {
+        let (name, input) = object.into_parts();
+        let name = Arc::new(name);
         let mut disconnected = false;
-        let result = database.scan(file, |id, offset| {
-            disconnected = events.send(Event::Match(path.clone(), id, offset)).is_err();
+        let result = database.scan(input, |id, offset| {
+            disconnected = events.send(Event::Match(name.clone(), id, offset)).is_err();
             if disconnected {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
@@ -45,7 +47,7 @@ fn scan_files<'a>(
         }
         let event = match result {
             Ok(()) => Event::Scanned,
-            Err(error) => Event::Error(path, error),
+            Err(error) => Event::Error(name, error),
         };
         if events.send(event).is_err() {
             return;
@@ -60,38 +62,38 @@ fn scan(
     output: &mut impl Write,
 ) -> io::Result<Summary> {
     thread::scope(|scope| {
-        let (file_tx, file_rx) = bounded(jobs * 2);
+        let (object_tx, object_rx) = bounded(jobs * 2);
         let (event_tx, event_rx) = bounded(jobs * 8);
         for _ in 0..jobs {
-            let files = file_rx.clone();
+            let objects = object_rx.clone();
             let events = event_tx.clone();
             thread::Builder::new().spawn_scoped(scope, move || {
-                scan_files(database, files, events);
+                scan_objects(database, objects, events);
             })?;
         }
-        drop(file_rx);
+        drop(object_rx);
         thread::Builder::new().spawn_scoped(scope, move || {
             walk::walk(root, |entry| match entry {
-                walk::Entry::File(path, file) => file_tx.send((path, file)).is_ok(),
+                walk::Entry::Object(object) => object_tx.send(object).is_ok(),
                 walk::Entry::Skipped => event_tx.send(Event::Skipped).is_ok(),
-                walk::Entry::Error(path, error) => {
-                    event_tx.send(Event::Error(path.into(), error)).is_ok()
-                }
+                walk::Entry::Error(path, error) => event_tx
+                    .send(Event::Error(Arc::new(ObjectName::new(path)), error))
+                    .is_ok(),
             });
         })?;
 
         let mut summary = Summary::default();
         for event in event_rx {
             match event {
-                Event::Match(path, id, offset) => {
-                    writeln!(output, "СОВПАДЕНИЕ {:?} {} {}", path, id, offset)?;
+                Event::Match(name, id, offset) => {
+                    writeln!(output, "СОВПАДЕНИЕ {:?} {} {}", name, id, offset)?;
                     summary.matches += 1;
                 }
                 Event::Scanned => summary.scanned += 1,
                 Event::Skipped => summary.skipped += 1,
-                Event::Error(path, error) => {
+                Event::Error(name, error) => {
                     summary.errors += 1;
-                    eprintln!("ОШИБКА {:?} — {}", path, error);
+                    eprintln!("ОШИБКА {:?} — {}", name, error);
                 }
             }
         }
